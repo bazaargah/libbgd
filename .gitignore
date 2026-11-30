@@ -1,0 +1,16 @@
+# Junk files
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Project files
+.idea/
+.vscode/
+
+# Build files
+.cache/
+build/
+cmake-build-*/
+out/
+compile_commands.json
