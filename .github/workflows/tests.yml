@@ -1,0 +1,17 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake --preset debug -DLIBBGD_BUILD_TESTS=ON
+      - run: cmake --build --preset debug --parallel
+      - run: ctest --test-dir build/debug --output-on-failure
