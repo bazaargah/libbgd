@@ -19,8 +19,17 @@ target_include_directories(
   $<INSTALL_INTERFACE:include>
 )
 
-enable_testing()
-add_subdirectory(tests)
+option(LIBBGD_BUILD_TESTS "Build libbgd tests" OFF)
+option(LIBBGD_BUILD_BENCHMARKS "Build libbgd benchmarks" OFF)
+
+if(LIBBGD_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests)
+endif()
+
+if(LIBBGD_BUILD_BENCHMARKS)
+  add_subdirectory(benchmarks)
+endif()
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
