@@ -48,6 +48,7 @@ struct decimal {
   using u64 = std::uint64_t;
   using wide = std::array<u64, 4>;
 
+  // Values are stored as signed two's-complement integers scaled by 10^18.
   static constexpr u64 scale = 1'000'000'000'000'000'000ULL;
 
   // 10^36 - 1, split into two 64-bit limbs.
@@ -59,22 +60,31 @@ struct decimal {
 
   constexpr decimal(u64 hi, u64 lo) noexcept : high{hi}, low{lo} {}
 
-  template <std::same_as<u64>... Ts>
-  static constexpr auto add(u64& r, u64 a, Ts... xs) noexcept {
-    u64 c = 0;
-    ((a += xs, c += (a < xs)), ...);
-    r = a;
-    return c;
+  // The carry from a two-limb addition is zero or one.
+  static constexpr auto add(u64& r, u64 a, u64 b) noexcept {
+    r = a + b;
+    return static_cast<u64>(r < a);
   }
 
-  template <std::same_as<u64>... Ts>
-  static constexpr auto sub(u64& r, u64 a, Ts... xs) noexcept {
-    u64 c = 0;
-    ((c += (a < xs), a -= xs), ...);
-    r = a;
-    return c;
+  // Adding three limbs can carry by two, so preserve both carries.
+  static constexpr auto add(u64& r, u64 a, u64 b, u64 c) noexcept {
+    const auto carry = add(r, a, b);
+    return carry + add(r, r, c);
   }
 
+  // The borrow from a two-limb subtraction is zero or one.
+  static constexpr auto sub(u64& r, u64 a, u64 b) noexcept {
+    r = a - b;
+    return static_cast<u64>(a < b);
+  }
+
+  static constexpr auto sub(u64& r, u64 a, u64 b, u64 borrow) noexcept {
+    const auto result = a - b;
+    r = result - borrow;
+    return static_cast<u64>(a < b) + static_cast<u64>(result < borrow);
+  }
+
+  // r is a remainder smaller than d. Compare 2r with d without division.
   static constexpr auto round(decimal q, decimal r, decimal d) noexcept {
     u64 hi, lo;
 
@@ -86,6 +96,8 @@ struct decimal {
   }
 
   static constexpr auto muladd(u64& r, u64 a, u64 b, u64 c) noexcept {
+    // Split operands into 32-bit halves so this remains portable and
+    // constexpr without relying on a compiler-specific 128-bit integer.
     constexpr u64 mask = (u64{1} << 32) - 1;
     const auto al = a & mask;
     const auto ah = a >> 32;
@@ -95,8 +107,10 @@ struct decimal {
     const auto p1 = al * bh;
     const auto p2 = ah * bl;
     const auto p3 = ah * bh;
-    c = add(r, p0, p1 << 32, p2 << 32, c);
-    return p3 + (p1 >> 32) + (p2 >> 32) + c;
+    auto carry = add(r, p0, p1 << 32);
+    carry += add(r, r, p2 << 32);
+    carry += add(r, r, c);
+    return p3 + (p1 >> 32) + (p2 >> 32) + carry;
   }
 
   // Precondition: hi < d.
@@ -115,6 +129,7 @@ struct decimal {
     const auto v1 = v >> 32;
 
     auto r = s ? (hi << s) | (lo >> (64 - s)) : hi;
+    // Consume one base-2^32 numerator digit and correct the trial quotient.
     const auto digit = [&](u64 next) constexpr noexcept {
       auto q = r / v1;
       auto rh = r % v1;
@@ -226,6 +241,8 @@ struct decimal {
   }
 
   static constexpr auto checked(decimal m, bool neg) noexcept -> result {
+    // m is an unsigned magnitude here; apply the sign only after validating
+    // that it fits the decimal domain.
     if (m.high > maxh || (m.high == maxh && m.low > maxl))
       return std::unexpected{error::overflow};
     return neg ? m.neg() : m;
@@ -235,10 +252,69 @@ struct decimal {
     return checked(n.abs(), n.is_neg());
   }
 
+  struct parsed {
+    u64 whole;
+    u64 fraction;
+    unsigned fraction_digits;
+    bool negative;
+  };
+
+  // This only recognizes the decimal spelling. Scaling and signed-range
+  // validation stay in parse(), so each phase has one responsibility.
+  [[nodiscard]] static constexpr auto scan(std::string_view s) noexcept
+      -> std::expected<parsed, error> {
+    auto neg = false;
+    if (!s.empty() && (s.front() == '+' || s.front() == '-')) {
+      neg = s.front() == '-';
+      s.remove_prefix(1);
+    }
+
+    u64 whole = 0, frac = 0;
+    unsigned digits = 0;
+    bool point = false;
+    bool seen = false;
+    bool previous_digit = false;
+
+    for (auto i = 0uz; i < s.size(); ++i) {
+      const char ch = s[i];
+      if (ch == '\'') {
+        if (!previous_digit || i + 1 == s.size() || s[i + 1] < '0' ||
+            s[i + 1] > '9')
+          return std::unexpected{error::invalid};
+        previous_digit = false;
+        continue;
+      }
+
+      if (ch == '.' && !point) {
+        point = true;
+        previous_digit = false;
+        continue;
+      }
+
+      if (ch < '0' || ch > '9') return std::unexpected{error::invalid};
+
+      seen = previous_digit = true;
+      const u64 d = ch - '0';
+      if (point) {
+        if (digits == 18) return std::unexpected{error::invalid};
+        frac = frac * 10 + d;
+        ++digits;
+      } else {
+        if (whole >= scale / 10) return std::unexpected{error::overflow};
+        whole = whole * 10 + d;
+      }
+    }
+    if (!seen) return std::unexpected{error::invalid};
+
+    return parsed{whole, frac, digits, neg};
+  }
+
   static constexpr auto muldiv(decimal a, decimal b, decimal c) noexcept
       -> result {
     if (c.is_zero()) return std::unexpected{error::division_by_zero};
 
+    // The wide operation is unsigned; determine the final sign before
+    // converting every operand to its magnitude.
     const auto neg = (a.is_neg() != b.is_neg()) != c.is_neg();
     const auto d = c.abs();
 
@@ -332,56 +408,17 @@ struct decimal {
 
   [[nodiscard]] static constexpr auto parse(std::string_view s) noexcept
       -> result {
-    auto neg = false;
-    if (!s.empty() && (s.front() == '+' || s.front() == '-')) {
-      neg = s.front() == '-';
-      s.remove_prefix(1);
-    }
+    const auto text = scan(s);
+    if (!text) return std::unexpected{text.error()};
 
-    u64 whole = 0, frac = 0;
-    unsigned digits = 0;
-    bool point = false;
-    bool seen = false;
-    bool previous_digit = false;
-
-    for (auto i = 0uz; i < s.size(); ++i) {
-      const char ch = s[i];
-      if (ch == '\'') {
-        if (!previous_digit || i + 1 == s.size() || s[i + 1] < '0' ||
-            s[i + 1] > '9')
-          return std::unexpected{error::invalid};
-        previous_digit = false;
-        continue;
-      }
-
-      if (ch == '.' && !point) {
-        point = true;
-        previous_digit = false;
-        continue;
-      }
-
-      if (ch < '0' || ch > '9') return std::unexpected{error::invalid};
-
-      seen = previous_digit = true;
-      const u64 d = ch - '0';
-      if (point) {
-        if (digits == 18) return std::unexpected{error::invalid};
-        frac = frac * 10 + d;
-        ++digits;
-      } else {
-        if (whole >= scale / 10) return std::unexpected{error::overflow};
-        whole = whole * 10 + d;
-      }
-    }
-    if (!seen) return std::unexpected{error::invalid};
-
-    for (; digits < 18; ++digits) {
-      frac *= 10;
+    auto fraction = text->fraction;
+    for (auto digits = text->fraction_digits; digits < 18; ++digits) {
+      fraction *= 10;
     }
 
     u64 lo;
-    const auto hi = muladd(lo, whole, scale, frac);
-    return checked(decimal{hi, lo}, neg);
+    const auto hi = muladd(lo, text->whole, scale, fraction);
+    return checked(decimal{hi, lo}, text->negative);
   }
 
   [[nodiscard]] constexpr bool operator==(const decimal&) const noexcept =
